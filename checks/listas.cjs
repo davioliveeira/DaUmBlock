@@ -14,7 +14,7 @@ const done = {running:false, done:true, hadError:false, flashLimit:false, phase:
   message:'Concluido! 12345 dominios convertidos em hash 64-bit'};
 const partial = {...done, hadError:true};
 const row = (name, count, httpCode, enabled=true) => ({name,count,httpCode,enabled,url:'https://example.org/'+name.toLowerCase()+'.txt'});
-const saved = {totalHashes:12345, estRawBytes:434500, fsTotal:851968, fsFree:415744, autoUpdateMode:1,
+const saved = {revision:0,totalHashes:12345, estRawBytes:434500, fsTotal:851968, fsFree:415744, autoUpdateMode:1,
   lists:[row('Publicidade',12345,200),row('Rastreadores',7987,503),row('Teste',0,0,false)]};
 const result = [];
 function check(label) { result.push(label); console.log('ok',label); }
@@ -57,9 +57,9 @@ async function run(){
           if(writeError) return r.fulfill({status:400,json:{ok:false,error:writeError}});
           if(compareRows){
             const params=new URLSearchParams(r.request().postData()), idx=Number(params.get('idx'));
-            if(params.get('expectedUrl')!==lists.lists[idx]?.url)
+            if(params.get('revision')!==String(lists.revision)||params.get('expectedUrl')!==lists.lists[idx]?.url)
               return r.fulfill({status:409,json:{ok:false,error:'As listas mudaram. Confira a seleção novamente.'}});
-            if(p==='/api/lists/delete') lists={...lists,lists:lists.lists.filter((_,i)=>i!==idx)};
+            if(p==='/api/lists/delete') lists={...lists,revision:lists.revision+1,lists:lists.lists.filter((_,i)=>i!==idx)};
             else lists.lists[idx].enabled=params.get('enabled')==='1';
           }
           return r.fulfill({json:{ok:true}});
@@ -186,9 +186,9 @@ async function run(){
       assert.match((await status())[1],/503/);
       check('A aba aberta reconhece uma atualização automática e busca a tabela na conclusão');
       writeError='Índice inválido';
-      await page.evaluate(url=>toggleList(0,false,url),saved.lists[0].url);
+      await page.evaluate(url=>toggleList(0,false,url,0),saved.lists[0].url);
       assert.equal(await page.locator('#toast').textContent(),writeError);
-      await page.evaluate(url=>deleteList(0,url),saved.lists[0].url);
+      await page.evaluate(url=>deleteList(0,url,0),saved.lists[0].url);
       assert.equal(await page.locator('#toast').textContent(),writeError);
       await page.evaluate(()=>saveSyncSchedule());
       assert.equal(await page.locator('#toast').textContent(),writeError);
@@ -201,7 +201,7 @@ async function run(){
       writeError='';
       await page.evaluate(()=>addBlocklist());
       assert.equal(await page.locator('#nl-name').inputValue(),'');
-      const target0='&expectedUrl='+encodeURIComponent(saved.lists[0].url);
+      const target0='&revision=0&expectedUrl='+encodeURIComponent(saved.lists[0].url);
       assert.deepEqual(writes.slice(0,3),[['/api/lists/toggle','idx=0&enabled=0'+target0],['/api/lists/delete','idx=0'+target0],['/api/lists/schedule','mode=1']]);
       assert.deepEqual(writes.at(-1),['/api/lists/add','name=Teste%20local&url=https%3A%2F%2Fexample.org%2Fteste.txt']);
       check('Somente gravações aceitas recebem confirmação e o formulário sobrevive a uma falha de rede');
@@ -311,7 +311,7 @@ async function run(){
         check('Confirmação de exclusão antiga não altera o item que herdou seu índice');
         writeError='hang';
         const post=new Promise(resolve=>{blocked=resolve;});
-        const saving=page.evaluate(url=>toggleList(0,false,url),lists.lists[0].url);
+        const saving=page.evaluate(url=>toggleList(0,false,url,0),lists.lists[0].url);
         const slowPost=await post;
         writeError='';
         fault='lists';
@@ -335,8 +335,10 @@ async function run(){
       await other.goto(origin);
       await other.locator('#sb-nav [data-tab="privacy"]').click();
       const targetB='https://example.org/b?x=1&d=a+b%20c';
-      for(const action of ['delete','toggle']){
-        lists={...saved,lists:[row('A',10,200),{...row('B',20,200),url:targetB},row('C',30,200)]};
+      for(const duplicate of [false,true]) for(const action of ['delete','toggle']){
+        const third=row('C',30,200);
+        if(duplicate) third.url=targetB;
+        lists={...saved,revision:41,lists:[row('A',10,200),{...row('B',20,200),url:targetB},third]};
         await Promise.all([poll(),other.evaluate(()=>pollSyncStatus(true))]);
         if(action==='delete') await page.locator('#lists-body button').nth(1).click();
         const n=writes.length;
@@ -354,7 +356,9 @@ async function run(){
         const params=new URLSearchParams(writes.at(-1)[1]);
         assert.equal(params.get('expectedUrl'),targetB);
         assert.equal(params.get('idx'),'1');
-        check('Duas abas, índice deslocado e URL com parâmetros. HTTP 409 preserva C e recarrega a tabela em '+action);
+        assert.equal(params.get('revision'),'41');
+        assert.equal(lists.revision,42);
+        check('Duas abas, índice deslocado e URL '+(duplicate?'duplicada':'distinta')+'. HTTP 409 preserva C e recarrega a tabela em '+action);
       }
       await other.close();
       compareRows=false;
