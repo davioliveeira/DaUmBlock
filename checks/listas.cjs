@@ -22,15 +22,16 @@ async function run(){
   fs.mkdirSync(out,{recursive:true});
   const browser = await chromium.launch();
   const errors = [], writes = [], unexpected = [];
-  let sync=partial, lists=saved, fault='', writeError='', statusCalls=0, blocked;
+  let sync=partial, lists=saved, fault='', writeError='', statusCalls=0, blocked, compareRows=false;
   try {
     for(const [variant,file] of [['antes',base],['depois',app]]){
       const html = fs.readFileSync(file,'utf8').split('R"rawliteral(')[1].split(')rawliteral"')[0];
-      const page = await browser.newPage({offline:true,locale:'pt-BR',serviceWorkers:'block',colorScheme:'light',viewport:{width:1420,height:852}});
+      const context = await browser.newContext({offline:true,locale:'pt-BR',serviceWorkers:'block',colorScheme:'light',viewport:{width:1420,height:852}});
+      const page = await context.newPage();
       page.setDefaultTimeout(4000);
       page.on('pageerror',e=>errors.push(e.message));
       await page.clock.install();
-      await page.route('**/*',async r=>{
+      await context.route('**/*',async r=>{
         const u=new URL(r.request().url()), p=u.pathname;
         if(u.origin!==origin){unexpected.push(u.origin); return r.abort();}
         if(p==='/') return r.fulfill({contentType:'text/html; charset=utf-8',body:html});
@@ -54,6 +55,13 @@ async function run(){
           if(writeError==='hang'){blocked(r);return;}
           if(writeError==='offline') return r.abort('internetdisconnected');
           if(writeError) return r.fulfill({status:400,json:{ok:false,error:writeError}});
+          if(compareRows){
+            const params=new URLSearchParams(r.request().postData()), idx=Number(params.get('idx'));
+            if(params.get('expectedUrl')!==lists.lists[idx]?.url)
+              return r.fulfill({status:409,json:{ok:false,error:'As listas mudaram. Confira a seleção novamente.'}});
+            if(p==='/api/lists/delete') lists={...lists,lists:lists.lists.filter((_,i)=>i!==idx)};
+            else lists.lists[idx].enabled=params.get('enabled')==='1';
+          }
           return r.fulfill({json:{ok:true}});
         }
         unexpected.push(p);
@@ -72,7 +80,7 @@ async function run(){
         assert.deepEqual(await status(),['OK','OK','Inativa']);
         assert.match(await page.locator('#tab-privacy').innerText(),/200 mil/);
         check('A base reproduz o selo OK após HTTP 503 com contagem antiga');
-        await page.close();
+        await context.close();
         continue;
       }
       assert.deepEqual(await status(),['HTTP 200','Erro HTTP 503','Inativa']);
@@ -178,9 +186,9 @@ async function run(){
       assert.match((await status())[1],/503/);
       check('A aba aberta reconhece uma atualização automática e busca a tabela na conclusão');
       writeError='Índice inválido';
-      await page.evaluate(()=>toggleList(0,false));
+      await page.evaluate(url=>toggleList(0,false,url),saved.lists[0].url);
       assert.equal(await page.locator('#toast').textContent(),writeError);
-      await page.evaluate(()=>deleteList(0));
+      await page.evaluate(url=>deleteList(0,url),saved.lists[0].url);
       assert.equal(await page.locator('#toast').textContent(),writeError);
       await page.evaluate(()=>saveSyncSchedule());
       assert.equal(await page.locator('#toast').textContent(),writeError);
@@ -193,7 +201,8 @@ async function run(){
       writeError='';
       await page.evaluate(()=>addBlocklist());
       assert.equal(await page.locator('#nl-name').inputValue(),'');
-      assert.deepEqual(writes.slice(0,3),[['/api/lists/toggle','idx=0&enabled=0'],['/api/lists/delete','idx=0'],['/api/lists/schedule','mode=1']]);
+      const target0='&expectedUrl='+encodeURIComponent(saved.lists[0].url);
+      assert.deepEqual(writes.slice(0,3),[['/api/lists/toggle','idx=0&enabled=0'+target0],['/api/lists/delete','idx=0'+target0],['/api/lists/schedule','mode=1']]);
       assert.deepEqual(writes.at(-1),['/api/lists/add','name=Teste%20local&url=https%3A%2F%2Fexample.org%2Fteste.txt']);
       check('Somente gravações aceitas recebem confirmação e o formulário sobrevive a uma falha de rede');
       await page.evaluate(()=>{
@@ -286,7 +295,7 @@ async function run(){
         assert.deepEqual(await names(),['Rastreadores','Teste']);
         assert.equal(await readyRows(),2);
         assert.equal(writes.length,n+1);
-        assert.deepEqual(writes.at(-1),['/api/lists/delete','idx=0']);
+        assert.deepEqual(writes.at(-1),['/api/lists/delete','idx=0'+target0]);
         check(('Bloqueia cliques repetidos e recupera a tabela mesmo sem status')+(failed?' após exclusão sem resposta':' após exclusão confirmada'));
       }
       {
@@ -302,7 +311,7 @@ async function run(){
         check('Confirmação de exclusão antiga não altera o item que herdou seu índice');
         writeError='hang';
         const post=new Promise(resolve=>{blocked=resolve;});
-        const saving=page.evaluate(()=>toggleList(0,false));
+        const saving=page.evaluate(url=>toggleList(0,false,url),lists.lists[0].url);
         const slowPost=await post;
         writeError='';
         fault='lists';
@@ -319,6 +328,36 @@ async function run(){
         assert.equal(writes.length,n+1);
         check('POST pendente expira e não é repetido. Somente a releitura libera os controles');
       }
+      compareRows=true;
+      const other=await context.newPage();
+      other.setDefaultTimeout(4500);
+      other.on('pageerror',e=>errors.push(e.message));
+      await other.goto(origin);
+      await other.locator('#sb-nav [data-tab="privacy"]').click();
+      const targetB='https://example.org/b?x=1&d=a+b%20c';
+      for(const action of ['delete','toggle']){
+        lists={...saved,lists:[row('A',10,200),{...row('B',20,200),url:targetB},row('C',30,200)]};
+        await Promise.all([poll(),other.evaluate(()=>pollSyncStatus(true))]);
+        if(action==='delete') await page.locator('#lists-body button').nth(1).click();
+        const n=writes.length;
+        await other.locator('#lists-body button').first().click();
+        await other.locator('#mc-ok').click();
+        await other.waitForFunction(()=>document.querySelectorAll('#lists-body button:enabled').length===2);
+        if(action==='delete') await page.locator('#mc-ok').click();
+        else await page.locator('#lists-body tr').nth(1).locator('label.switch').click();
+        await page.waitForFunction(()=>document.querySelectorAll('#lists-body button:enabled').length===2);
+        assert.match(await page.locator('#toast').textContent(),/As listas mudaram/);
+        assert.deepEqual(await names(),['B','C']);
+        assert.equal(lists.lists[1].enabled,true);
+        assert.equal(writes.length,n+2);
+        assert.equal(writes.at(-1)[0],'/api/lists/'+action);
+        const params=new URLSearchParams(writes.at(-1)[1]);
+        assert.equal(params.get('expectedUrl'),targetB);
+        assert.equal(params.get('idx'),'1');
+        check('Duas abas, índice deslocado e URL com parâmetros. HTTP 409 preserva C e recarrega a tabela em '+action);
+      }
+      await other.close();
+      compareRows=false;
       lists=saved;
       sync=partial;
       await page.clock.fastForward(3500);
@@ -336,7 +375,7 @@ async function run(){
       await page.clock.fastForward(20000);
       assert.equal(statusCalls,n);
       check('HTTP 401 volta ao login e encerra o acompanhamento');
-      await page.close();
+      await context.close();
     }
     assert.deepEqual(errors,[]);
     assert.deepEqual(unexpected,[]);

@@ -9,12 +9,14 @@ for file in web_server.h web_ui.h config.h local_dns.h; do
 done
 git show 744b3302216f884af8ab4aeda4a8a2fa2b0e9989:web_ui.h > build/inicio.h
 git show c43647a100396e88b6b59a7cbdbcc4bf13ab7273:web_server.h > build/ip.h
-git show 716330fbf33a3caf4d91e1eb97fa5f73c0a01607:web_ui.h > build/listas.h
+git show 77f2555ede2562a4f171700499db49ec3c501cdb:web_ui.h > build/listas.h
+git show 77f2555ede2562a4f171700499db49ec3c501cdb:web_server.h > build/listas_server.h
 git show a9d8f0f4a00129ff9df146259d40528b55255b14:web_ui.h > build/visual.h
 
 python3 ip.py
 node ip_ui.cjs
 node inicio.cjs
+python3 listas_server.py
 node listas.cjs
 ORIGINAL=1 RESULTS=build/antes SOURCE=build/web_ui.h node visual.cjs
 node visual.cjs
